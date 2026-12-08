@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import {
   Network,
   Search,
@@ -30,9 +30,11 @@ import {
   Loader2,
   RefreshCw
 } from 'lucide-react';
-import FundFlowGraph from '../FundFlowGraph';
 import HackForensicCard from '../HackForensicCard';
 import { getApiUrl } from '../../config/api';
+
+const FundFlowGraph = lazy(() => import('../FundFlowGraph'));
+const pendingTrace = 'Advanced tracing is pending. The graph shows available primary evidence.';
 
 export default function InvestigationTab() {
   const [txHash, setTxHash] = useState('0xb8502e9fd5f5737de0f3e3139be8df8fcd6e7fa6e43b5ff05c27dcaa57b81eee'); // PancakeBunny BSC Exploit
@@ -46,49 +48,63 @@ export default function InvestigationTab() {
   const [whitelistedAssets, setWhitelistedAssets] = useState([]);
   const [activeSubTab, setActiveSubTab] = useState('summary');
 
-  // Advanced trace polling state
   const [traceData, setTraceData] = useState(null);
-  const [tracePolling, setTracePolling] = useState(false);
-  const tracePollerRef = useRef(null);
+  const [traceStatus, setTraceStatus] = useState(null);
+  const tracePolling = traceStatus === pendingTrace;
+  const investigationRef = useRef(null);
 
-  // Poll for advanced fund trace (runs in background after primary analysis)
-  const startTracePolling = (caseId) => {
-    if (tracePollerRef.current) clearInterval(tracePollerRef.current);
-    setTracePolling(true);
-    setTraceData(null);
-    let attempts = 0;
-    const MAX_ATTEMPTS = 40; // 40 × 15s = 10 min max
-
-    tracePollerRef.current = setInterval(async () => {
-      attempts++;
+  async function pollTrace(analysis, token, signal) {
+    for (let attempt = 1; attempt <= 40 && !signal.aborted; attempt++) {
       try {
-        const token = localStorage.getItem('securetrace_token');
-        const res = await fetch(getApiUrl(`/api/analysis/trace/${caseId}`), {
-          headers: {
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
+        const response = await fetch(getApiUrl('/api/analysis/trace/' + encodeURIComponent(analysis.caseId)), {
+          headers: token ? { Authorization: 'Bearer ' + token } : {},
+          signal,
         });
-        const json = await res.json();
-        if (json.success && json.traceReady && json.trace) {
-          setTraceData(json.trace);
-          setTracePolling(false);
-          clearInterval(tracePollerRef.current);
-        } else if (attempts >= MAX_ATTEMPTS) {
-          setTracePolling(false);
-          clearInterval(tracePollerRef.current);
+        if (signal.aborted) return;
+        if ([401, 403, 404].includes(response.status)) {
+          setTraceStatus(response.status === 404
+            ? 'The backend could not find this case for advanced tracing.'
+            : 'Sign in again to retrieve advanced trace evidence.');
+          return;
+        }
+        const result = await response.json();
+        if (signal.aborted) return;
+        if (response.ok && result.success && result.caseId === analysis.caseId && result.traceReady && result.trace) {
+          const trace = result.trace;
+          if ((trace.caseId != null && trace.caseId !== analysis.caseId) ||
+              (trace.txHash != null && trace.txHash.toLowerCase() !== analysis.txHash.toLowerCase()) ||
+              (trace.chainId != null && Number(trace.chainId) !== Number(analysis.chainId))) {
+            setTraceStatus('The backend returned a trace for a different investigation.');
+            return;
+          }
+          setTraceData(trace);
+          setTraceStatus(null);
+          return;
+        }
+        if (attempt === 40) {
+          setTraceStatus(response.ok && result.success && result.caseId === analysis.caseId
+            ? 'The backend has not returned an advanced trace. Only primary evidence is available.'
+            : 'The advanced trace could not be retrieved.');
         }
       } catch {
-        if (attempts >= MAX_ATTEMPTS) {
-          setTracePolling(false);
-          clearInterval(tracePollerRef.current);
-        }
+        if (signal.aborted) return;
+        if (attempt === 40) setTraceStatus('The advanced trace could not be retrieved.');
       }
-    }, 15000); // poll every 15s
-  };
+      if (attempt < 40 && !signal.aborted) {
+        await new Promise(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, 15000);
+          signal.addEventListener('abort', finish, { once: true });
+        });
+      }
+    }
+  }
 
-  useEffect(() => {
-    return () => { if (tracePollerRef.current) clearInterval(tracePollerRef.current); };
-  }, []);
+  useEffect(() => () => investigationRef.current?.abort(), []);
 
   // Fetch Whitelisted Assets for the chain
   useEffect(() => {
@@ -109,46 +125,68 @@ export default function InvestigationTab() {
 
   // Execute Primary Transaction Analysis API call
   const handleRunAnalysis = async () => {
-    if (!txHash || !txHash.startsWith('0x') || txHash.trim().length !== 66) {
+    const requestedHash = txHash.trim();
+    if (!/^0x[\da-f]{64}$/i.test(requestedHash)) {
       setErrorMsg('Please enter a valid 66-character EVM transaction hash (starting with 0x).');
       return;
     }
 
+    investigationRef.current?.abort();
+    const controller = new AbortController();
+    investigationRef.current = controller;
+    const { signal } = controller;
+    const requestedChain = Number(chain);
+    const requestedDepth = Number(tracingDepth);
     setIsAnalyzing(true);
     setErrorMsg(null);
+    setAnalysisData(null);
+    setTraceData(null);
+    setTraceStatus(null);
+    setActiveSubTab('summary');
 
     try {
       const token = localStorage.getItem('securetrace_token');
       const response = await fetch(getApiUrl('/api/analysis/primary'), {
         method: 'POST',
+        signal,
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          txHash: txHash.trim(),
-          chainId: parseInt(chain, 10),
-          depth: parseInt(tracingDepth, 10),
+          txHash: requestedHash,
+          chainId: requestedChain,
+          depth: requestedDepth,
           maxWallets: parseInt(maxWallets, 10) || 20,
           forwardPeriodSec: parseInt(forwardPeriodSec, 10) || 172800,
         }),
       });
 
       const json = await response.json();
-      if (json.success && json.data) {
-        setAnalysisData(json.data);
-        // Start polling for advanced fund trace if depth > 1
-        if (parseInt(tracingDepth, 10) > 1 && json.data.caseId) {
-          startTracePolling(json.data.caseId);
+      if (signal.aborted) return;
+      if (response.ok && json.success && json.data) {
+        const analysis = json.data;
+        if (analysis.txHash?.toLowerCase() !== requestedHash.toLowerCase() ||
+            Number(analysis.chainId) !== requestedChain) {
+          setErrorMsg('The backend returned evidence for a different transaction or chain.');
+          return;
+        }
+        setAnalysisData(analysis);
+        if (requestedDepth > 1 && analysis.caseId) {
+          setTraceStatus(pendingTrace);
+          void pollTrace(analysis, token, signal);
+        } else {
+          setTraceStatus(requestedDepth <= 1
+            ? 'Advanced tracing requires a depth greater than 1. The graph shows available primary evidence.'
+            : 'The backend returned no case ID for advanced tracing.');
         }
       } else {
         setErrorMsg(json.message || 'Transaction analysis failed.');
       }
     } catch (err) {
-      console.error(err);
-      setErrorMsg('Network error connecting to backend API: ' + err.message);
+      if (!signal.aborted) setErrorMsg('Network error connecting to backend API: ' + err.message);
     } finally {
-      setIsAnalyzing(false);
+      if (!signal.aborted) setIsAnalyzing(false);
     }
   };
 
@@ -384,21 +422,19 @@ export default function InvestigationTab() {
             >
               Web3 Address Labels ({analysisData.addressTags?.length || 0})
             </button>
-            {parseInt(tracingDepth, 10) > 1 && (
-              <button
-                onClick={() => setActiveSubTab('fundtrace')}
-                className={`px-3 py-1.5 rounded-lg font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${activeSubTab === 'fundtrace' ? 'bg-violet-500 text-white' : 'text-slate-400 hover:text-white bg-slate-900'
-                  }`}
-              >
-                {tracePolling
-                  ? <Loader2 className="w-3 h-3 animate-spin text-violet-400" />
-                  : <GitBranch className="w-3 h-3" />
-                }
-                Fund Trace Graph
-                {tracePolling && <span className="text-[10px] text-violet-300 ml-1">Running…</span>}
-                {traceData && <span className="text-[10px] text-emerald-300 ml-1">✓ Ready</span>}
-              </button>
-            )}
+            <button
+              onClick={() => setActiveSubTab('fundtrace')}
+              className={`px-3 py-1.5 rounded-lg font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${activeSubTab === 'fundtrace' ? 'bg-violet-500 text-white' : 'text-slate-400 hover:text-white bg-slate-900'
+                }`}
+            >
+              {tracePolling
+                ? <Loader2 className="w-3 h-3 animate-spin text-violet-400" />
+                : <GitBranch className="w-3 h-3" />
+              }
+              Fund Trace Graph
+              {tracePolling && <span className="text-[10px] text-violet-300 ml-1">Running…</span>}
+              {traceData?.status === 'COMPLETED' && <span className="text-[10px] text-emerald-300 ml-1">✓ Ready</span>}
+            </button>
           </div>
 
           {/* TAB 1: Victims & Attackers */}
@@ -681,27 +717,20 @@ export default function InvestigationTab() {
           )}
 
           {/* TAB 5: Advanced Fund Trace Graph */}
-          {activeSubTab === 'fundtrace' && (
-            <div className="space-y-5">
-              {/* Status Banner */}
-              {tracePolling && !traceData && (
-                <div className="p-4 rounded-xl bg-violet-500/10 border border-violet-500/30 flex items-center gap-3">
-                  <Loader2 className="w-5 h-5 animate-spin text-violet-400 shrink-0" />
-                  <div>
-                    <div className="text-sm font-semibold text-violet-300">Advanced Fund Trace Running…</div>
-                    <div className="text-xs text-slate-400 mt-0.5">
-                      Following funds from attacker wallets using RPC eth_getLogs across a 2-day forward window. Polling every 15s…
-                    </div>
-                  </div>
-                </div>
+          <div className="space-y-5" hidden={activeSubTab !== 'fundtrace'}>
+              {traceStatus && (
+                <p role="status" className="p-4 rounded-xl bg-slate-900 border border-slate-700 text-xs text-slate-300">
+                  {traceStatus}
+                </p>
               )}
-
-              {!tracePolling && !traceData && (
-                <div className="p-4 rounded-xl bg-slate-900 border border-slate-700 text-xs text-slate-400 flex items-center gap-2">
-                  <GitBranch className="w-4 h-4 text-slate-500" />
-                  Advanced fund trace not yet available. Re-run analysis with depth &gt; 1 to trigger tracing.
-                </div>
-              )}
+              <Suspense fallback={<p role="status" className="text-xs text-slate-300">Loading fund flow graph...</p>}>
+                <FundFlowGraph
+                  key={JSON.stringify([analysisData.chainId, analysisData.txHash, analysisData.caseId])}
+                  primary={analysisData}
+                  traceData={traceData}
+                  visible={activeSubTab === 'fundtrace'}
+                />
+              </Suspense>
 
               {traceData && (
                 <div className="space-y-5">
@@ -744,9 +773,6 @@ export default function InvestigationTab() {
                       </div>
                     </div>
                   </div>
-
-                  {/* Interactive Multi-Hop Fund Flow Chart */}
-                  <FundFlowGraph traceData={traceData} chainId={parseInt(chain, 10)} />
 
                   {/* Exit Points (CEX / Bridge / Mixer) */}
                   {traceData.exitPoints && traceData.exitPoints.length > 0 && (
@@ -904,8 +930,7 @@ export default function InvestigationTab() {
                   )}
                 </div>
               )}
-            </div>
-          )}
+          </div>
         </div>
       ) : (
         /* Empty Prompt */
